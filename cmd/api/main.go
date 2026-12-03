@@ -84,6 +84,7 @@ func run() error {
 		Auth:    authSvc,
 		Users:   userSvc,
 		Tickets: ticketSvc,
+		KB:      service.NewKBService(repository.NewKBRepo(db)),
 		Logger:  log,
 	})
 

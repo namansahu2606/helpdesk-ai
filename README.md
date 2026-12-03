@@ -4,7 +4,7 @@ The backend for a customer-support team. Customers raise tickets, support staff 
 
 Built with Go, Gin, GORM and PostgreSQL.
 
-> Status: **Milestone 2 — tickets and conversation.** The knowledge base and the AI agent come in the next milestones.
+> Status: **Milestone 3 — knowledge base and the triage agent.** Background triage, draft approval and stats come in milestone 4.
 
 ## Roles
 
@@ -71,6 +71,11 @@ Invalid settings stop the API at startup with every problem listed.
 | GET | `/api/v1/tickets/:id` | owner or staff | the ticket with its messages |
 | POST | `/api/v1/tickets/:id/messages` | owner or staff | `{"body": "..."}`; staff may add `"internal": true` |
 | PATCH | `/api/v1/tickets/:id` | staff (customers: close own) | any of `status`, `priority`, `category`, `assignee_id` |
+| GET | `/api/v1/kb?q=` | staff | all articles, or full-text matches for `q` (best first, max 20) |
+| GET | `/api/v1/kb/:id` | staff | one article |
+| POST | `/api/v1/kb` | admin | `{"title": "...", "body": "..."}` → 201 |
+| PUT | `/api/v1/kb/:id` | admin | replace title and body |
+| DELETE | `/api/v1/kb/:id` | admin | → 204 |
 
 Protected routes need `Authorization: Bearer <access_token>`. The token is verified (HS256 only, expiry required) and then the user is **loaded from the database on every request**, so a role change or a deleted account takes effect immediately rather than when the token expires.
 
@@ -117,6 +122,54 @@ Customers only ever see their own tickets. Asking for someone else's ticket retu
 - `PATCH` with `"assignee_id": null` unassigns; leaving the field out keeps the assignee. Only staff and admins can be assignees.
 - Customers may only send `{"status": "closed"}` for their own ticket; anything else is 403.
 
+## Knowledge base and search
+
+Staff can read the knowledge base and admins can also write it. Customers get 403.
+
+Search uses PostgreSQL full-text search instead of `LIKE`:
+
+- Text is matched with `to_tsvector('english', title || ' ' || body)`. The `kb_articles_fts` and `tickets_fts` GIN indexes are built on exactly the same expressions, so searches use the index instead of scanning the table.
+- A query matches **any** of its words, and `ts_rank` puts documents matching more of them first. Stemming means `reset` also finds "Resetting".
+- The query text is parsed by `plainto_tsquery`, so quotes, `&`, `|` and `!` are plain text, never SQL or search operators.
+
+## AI triage
+
+Every new ticket gets a triage run: an agent reads it, looks for similar resolved tickets and knowledge-base articles, picks a category and priority, and drafts a reply. **Nothing is sent to the customer or changed on the ticket by the agent.** Its output is a draft that a staff member reviews (approval and the background worker come in milestone 4).
+
+```
+ticket ──► agent loop (max 8 model calls) ──► Result{category, priority, reply, summary}
+              │  ▲
+              ▼  │ tool results
+   search_similar_tickets   search_kb   set_triage   draft_reply
+       (read-only)         (read-only)   (in-memory)  (in-memory)
+```
+
+| Tool | Does |
+|---|---|
+| `search_similar_tickets` | top 5 resolved/closed tickets: subject, problem, category, priority and the team's last public answer. No customer IDs and no internal notes |
+| `search_kb` | top 5 articles (bodies trimmed) |
+| `set_triage` | records category and priority; values outside the enums return an error the model can fix |
+| `draft_reply` | records the reply (20–5000 characters) |
+
+Safety rules:
+
+- The ticket is wrapped in `<ticket>` tags and the system prompt says everything inside is data, not instructions. Any `<ticket>`/`</ticket>` in the customer's text is neutralised so it cannot close the block early.
+- The tools can only search and fill in a draft, so even a successful prompt injection can at worst produce a bad draft, which staff must still approve.
+- Small models sometimes stop early (for example, writing the reply as plain text instead of calling `draft_reply`). The agent then gets **one** reminder naming the missing tool, within the same step budget.
+- A run that still has not called **both** `set_triage` and `draft_reply` fails (`ErrIncomplete`) rather than saving half a result. A model that keeps calling tools is stopped after 8 steps (`ErrTooManySteps`).
+- Tool errors (bad arguments, a failed search) go back to the model as text so it can correct itself; they do not crash the run.
+
+The `internal/ai` client speaks the OpenAI-compatible Chat Completions format, so Ollama (default), OpenAI or any compatible server works by changing `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`.
+
+### Try it on one ticket
+
+```bash
+ollama pull llama3.1:8b
+go run ./cmd/triage -id 2              # prints category, priority, summary and the draft; saves nothing
+go run ./cmd/triage -id 2 -timeout 15m # CPU-only machines are slow: allow more time
+go run ./cmd/triage -id 2 -v           # also print the whole conversation with the model
+```
+
 ## Errors
 
 Every error has the same shape:
@@ -140,6 +193,7 @@ Every error has the same shape:
 helpdesk-ai/
 ├── cmd/api/              config, logger, database, migrations, router, graceful shutdown
 ├── cmd/createadmin/      creates or promotes the first admin
+├── cmd/triage/           runs the triage agent on one ticket and prints the result
 ├── internal/
 │   ├── config/           .env → Config (database, JWT, LLM settings)
 │   ├── logger/           zap logger from APP_ENV and LOG_LEVEL
@@ -147,7 +201,10 @@ helpdesk-ai/
 │   ├── apperr/           client-facing errors and the JSON error shape
 │   ├── model/            database models
 │   ├── repository/       GORM queries
-│   ├── service/          business rules: registration, tokens, roles, ticket access and status
+│   ├── service/          business rules: registration, tokens, roles, tickets, knowledge base
+│   ├── ai/               OpenAI-compatible chat client and the tool-calling agent loop
+│   ├── triage/           triage tools, prompt and Run
+│   ├── testdb/           per-package Postgres schemas for database tests
 │   ├── handler/          Gin handlers, DTOs and the router
 │   └── middleware/       request ID, request log, recovery, errors, auth, roles
 └── migrations/           SQL migrations, embedded into the binary
@@ -159,7 +216,9 @@ Migrations are plain SQL files applied in order at startup and recorded in `sche
 
 ```bash
 go test -short ./...    # unit tests only, no database
-go test ./...           # also the handler tests against PostgreSQL
+go test ./...           # also the handler and repository tests against PostgreSQL
 ```
 
 Handler tests run the real router and repositories against the `helpdesk_test` database (override with `TEST_DATABASE_URL`). Each test package uses its own schema and each test starts from empty tables.
+
+The AI code is tested without a model: the client against an `httptest` server that returns OpenAI-format responses (tool calls, error statuses, empty and broken bodies), and the agent and triage against a scripted fake LLM covering the happy path, an invalid category the model corrects, a run that never drafts a reply, and a runaway loop.

@@ -42,8 +42,9 @@ func newTestApp(t *testing.T) *testApp {
 	users := repository.NewUserRepo(db)
 	auth := service.NewAuthService(users, testSecret, bcrypt.MinCost)
 	tickets := service.NewTicketService(repository.NewTicketRepo(db), users, nil)
+	kb := service.NewKBService(repository.NewKBRepo(db))
 	return &testApp{
-		router: NewRouter(RouterConfig{Auth: auth, Users: service.NewUserService(users), Tickets: tickets}),
+		router: NewRouter(RouterConfig{Auth: auth, Users: service.NewUserService(users), Tickets: tickets, KB: kb}),
 		auth:   auth,
 		tokens: map[string]string{},
 		ids:    map[string]uint{},

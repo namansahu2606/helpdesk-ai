@@ -14,6 +14,7 @@ type RouterConfig struct {
 	Auth    *service.AuthService
 	Users   *service.UserService
 	Tickets *service.TicketService
+	KB      *service.KBService
 	Logger  *zap.Logger
 }
 
@@ -31,6 +32,7 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	authH := NewAuthHandler(cfg.Auth, cfg.Users)
 	adminH := NewAdminHandler(cfg.Users)
 	ticketH := NewTicketHandler(cfg.Tickets)
+	kbH := NewKBHandler(cfg.KB)
 
 	r := gin.New()
 	// Order matters: RequestID first so every later log line has the ID,
@@ -53,6 +55,15 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	authed.GET("/tickets/:id", ticketH.Get)
 	authed.PATCH("/tickets/:id", ticketH.Update)
 	authed.POST("/tickets/:id/messages", ticketH.Reply)
+
+	// Knowledge base: staff and admins read, the service lets only admins
+	// write. Customers are turned away here.
+	kb := authed.Group("/kb", middleware.RequireRole(model.RoleStaff, model.RoleAdmin))
+	kb.GET("", kbH.List)
+	kb.GET("/:id", kbH.Get)
+	kb.POST("", kbH.Create)
+	kb.PUT("/:id", kbH.Update)
+	kb.DELETE("/:id", kbH.Delete)
 
 	admin := authed.Group("/admin", middleware.RequireRole(model.RoleAdmin))
 	admin.GET("/users", adminH.ListUsers)
