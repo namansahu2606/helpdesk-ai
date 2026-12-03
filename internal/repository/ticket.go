@@ -97,11 +97,17 @@ func (r *TicketRepo) List(ctx context.Context, f TicketFilter) ([]model.Ticket, 
 	return tickets, total, err
 }
 
-// Save writes every field of t. The service loads the ticket, applies its
-// rules, and saves the result.
+// triageColumns are owned by the triage worker and written only with
+// targeted updates (see DraftRepo). Saving a whole ticket skips them, so a
+// staff edit made while a run is in progress cannot reset triage_status to
+// a stale value.
+var triageColumns = []string{"Messages", "TriageStatus", "TriageError"}
+
+// Save writes every field of t except the triage columns. The service loads
+// the ticket, applies its rules, and saves the result.
 func (r *TicketRepo) Save(ctx context.Context, t model.Ticket) (model.Ticket, error) {
 	t.Messages = nil
-	err := r.db.WithContext(ctx).Omit("Messages").Save(&t).Error
+	err := r.db.WithContext(ctx).Omit(triageColumns...).Save(&t).Error
 	return t, err
 }
 
@@ -114,7 +120,7 @@ func (r *TicketRepo) AddMessage(ctx context.Context, m model.Message, t model.Ti
 			return err
 		}
 		t.Messages = nil
-		return tx.Omit("Messages").Save(&t).Error
+		return tx.Omit(triageColumns...).Save(&t).Error
 	})
 	return m, err
 }

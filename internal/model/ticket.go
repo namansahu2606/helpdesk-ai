@@ -43,15 +43,17 @@ var (
 
 // Ticket is one customer request.
 type Ticket struct {
-	ID           uint       `gorm:"primaryKey" json:"id"`
-	Subject      string     `gorm:"size:200;not null" json:"subject"`
-	Body         string     `gorm:"type:text;not null" json:"body"`
-	Status       string     `gorm:"size:20;not null;default:open;index" json:"status"`
-	Priority     string     `gorm:"size:10;not null;default:medium;index" json:"priority"`
-	Category     string     `gorm:"size:20;not null;default:other" json:"category"`
-	CustomerID   uint       `gorm:"not null;index" json:"customer_id"`
-	AssigneeID   *uint      `gorm:"index" json:"assignee_id"` // nil = unassigned
-	TriageStatus string     `gorm:"size:10;not null;default:pending" json:"triage_status"`
+	ID           uint   `gorm:"primaryKey" json:"id"`
+	Subject      string `gorm:"size:200;not null" json:"subject"`
+	Body         string `gorm:"type:text;not null" json:"body"`
+	Status       string `gorm:"size:20;not null;default:open;index" json:"status"`
+	Priority     string `gorm:"size:10;not null;default:medium;index" json:"priority"`
+	Category     string `gorm:"size:20;not null;default:other" json:"category"`
+	CustomerID   uint   `gorm:"not null;index" json:"customer_id"`
+	AssigneeID   *uint  `gorm:"index" json:"assignee_id"` // nil = unassigned
+	TriageStatus string `gorm:"size:10;not null;default:pending" json:"triage_status"`
+	// TriageError says why the last triage run failed (staff only).
+	TriageError  *string    `json:"triage_error,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	FirstReplyAt *time.Time `json:"first_reply_at"`

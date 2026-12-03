@@ -15,6 +15,8 @@ type RouterConfig struct {
 	Users   *service.UserService
 	Tickets *service.TicketService
 	KB      *service.KBService
+	Drafts  *service.DraftService
+	Stats   *service.StatsService
 	Logger  *zap.Logger
 }
 
@@ -33,6 +35,8 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	adminH := NewAdminHandler(cfg.Users)
 	ticketH := NewTicketHandler(cfg.Tickets)
 	kbH := NewKBHandler(cfg.KB)
+	draftH := NewDraftHandler(cfg.Drafts)
+	statsH := NewStatsHandler(cfg.Stats)
 
 	r := gin.New()
 	// Order matters: RequestID first so every later log line has the ID,
@@ -56,6 +60,13 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	authed.PATCH("/tickets/:id", ticketH.Update)
 	authed.POST("/tickets/:id/messages", ticketH.Reply)
 
+	// AI draft review. Customers get 403 from the service, even for their
+	// own tickets: drafts are internal until a staff member approves one.
+	authed.GET("/tickets/:id/ai-draft", draftH.Get)
+	authed.POST("/tickets/:id/ai-draft/approve", draftH.Approve)
+	authed.POST("/tickets/:id/ai-draft/reject", draftH.Reject)
+	authed.POST("/tickets/:id/triage", draftH.Rerun)
+
 	// Knowledge base: staff and admins read, the service lets only admins
 	// write. Customers are turned away here.
 	kb := authed.Group("/kb", middleware.RequireRole(model.RoleStaff, model.RoleAdmin))
@@ -68,6 +79,7 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	admin := authed.Group("/admin", middleware.RequireRole(model.RoleAdmin))
 	admin.GET("/users", adminH.ListUsers)
 	admin.PATCH("/users/:id/role", adminH.ChangeRole)
+	admin.GET("/stats", statsH.Get)
 
 	return r
 }
