@@ -1,0 +1,52 @@
+package handler
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/namansahu2606/helpdesk-ai/internal/middleware"
+	"github.com/namansahu2606/helpdesk-ai/internal/model"
+	"github.com/namansahu2606/helpdesk-ai/internal/service"
+	"go.uber.org/zap"
+)
+
+// RouterConfig holds everything the router needs. main.go builds the real
+// services; tests build them on top of in-memory fakes.
+type RouterConfig struct {
+	Auth   *service.AuthService
+	Users  *service.UserService
+	Logger *zap.Logger
+}
+
+// NewRouter builds the Gin engine with all middleware and routes. Tests use
+// it too, so they exercise exactly the routes and middleware order that
+// production uses.
+func NewRouter(cfg RouterConfig) *gin.Engine {
+	useJSONFieldNames()
+
+	log := cfg.Logger
+	if log == nil {
+		log = zap.NewNop()
+	}
+
+	authH := NewAuthHandler(cfg.Auth, cfg.Users)
+	adminH := NewAdminHandler(cfg.Users)
+
+	r := gin.New()
+	// Order matters: RequestID first so every later log line has the ID,
+	// then the request logger, then recovery and error rendering.
+	r.Use(middleware.RequestID(), middleware.RequestLogger(log), middleware.Recovery(log), middleware.ErrorHandler(log))
+
+	v1 := r.Group("/api/v1")
+	v1.POST("/auth/register", authH.Register)
+	v1.POST("/auth/login", authH.Login)
+	v1.POST("/auth/refresh", authH.Refresh)
+	v1.POST("/auth/logout", authH.Logout)
+
+	authed := v1.Group("", middleware.Auth(cfg.Auth))
+	authed.GET("/auth/me", authH.Me)
+
+	admin := authed.Group("/admin", middleware.RequireRole(model.RoleAdmin))
+	admin.GET("/users", adminH.ListUsers)
+	admin.PATCH("/users/:id/role", adminH.ChangeRole)
+
+	return r
+}

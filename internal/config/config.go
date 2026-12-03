@@ -1,0 +1,111 @@
+// Package config loads the application settings from environment variables
+// (and a local .env file in development) into a single validated Config.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/joho/godotenv"
+)
+
+// minJWTSecretLength is the shortest HS256 secret we accept. Shorter secrets
+// can be brute-forced offline from a single captured token.
+const minJWTSecretLength = 32
+
+// Config holds every setting the API needs. It is built once at startup and
+// passed down explicitly; nothing reads environment variables after that.
+type Config struct {
+	AppEnv      string
+	Port        string
+	LogLevel    string
+	DatabaseURL string
+	JWTSecret   string
+
+	// LLMBaseURL, LLMAPIKey and LLMModel select any OpenAI-compatible chat
+	// API: a local Ollama server or a hosted provider.
+	LLMBaseURL    string
+	LLMAPIKey     string
+	LLMModel      string
+	TriageWorkers int
+}
+
+// Load reads .env (if present) and the environment, applies defaults and
+// validates the result. All problems are reported together so a broken
+// deployment can be fixed in one go.
+func Load() (Config, error) {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Config{}, fmt.Errorf("load .env: %w", err)
+	}
+
+	cfg := Config{
+		AppEnv:      getenv("APP_ENV", "development"),
+		Port:        getenv("PORT", "8080"),
+		LogLevel:    getenv("LOG_LEVEL", "info"),
+		DatabaseURL: os.Getenv("DATABASE_URL"),
+		JWTSecret:   os.Getenv("JWT_SECRET"),
+
+		LLMBaseURL: strings.TrimRight(getenv("LLM_BASE_URL", "http://localhost:11434/v1"), "/"),
+		LLMAPIKey:  os.Getenv("LLM_API_KEY"),
+		LLMModel:   getenv("LLM_MODEL", "llama3.1:8b"),
+	}
+
+	var problems []error
+	workers, err := strconv.Atoi(getenv("TRIAGE_WORKERS", "2"))
+	if err != nil {
+		problems = append(problems, fmt.Errorf("TRIAGE_WORKERS must be a number, got %q", os.Getenv("TRIAGE_WORKERS")))
+	}
+	cfg.TriageWorkers = workers
+
+	if err := errors.Join(append(problems, cfg.validate())...); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c Config) validate() error {
+	var problems []error
+
+	if !slices.Contains([]string{"development", "production"}, c.AppEnv) {
+		problems = append(problems, fmt.Errorf("APP_ENV must be development or production, got %q", c.AppEnv))
+	}
+	if port, err := strconv.Atoi(c.Port); err != nil || port < 1 || port > 65535 {
+		problems = append(problems, fmt.Errorf("PORT must be a number between 1 and 65535, got %q", c.Port))
+	}
+	if !slices.Contains([]string{"debug", "info", "warn", "error"}, c.LogLevel) {
+		problems = append(problems, fmt.Errorf("LOG_LEVEL must be debug, info, warn or error, got %q", c.LogLevel))
+	}
+	if c.DatabaseURL == "" {
+		problems = append(problems, errors.New("DATABASE_URL is required"))
+	}
+	switch {
+	case c.JWTSecret == "":
+		problems = append(problems, errors.New("JWT_SECRET is required"))
+	case len(c.JWTSecret) < minJWTSecretLength:
+		problems = append(problems, fmt.Errorf("JWT_SECRET is too weak: use at least %d characters", minJWTSecretLength))
+	}
+	if u, err := url.Parse(c.LLMBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		problems = append(problems, fmt.Errorf("LLM_BASE_URL must be an http(s) URL, got %q", c.LLMBaseURL))
+	}
+	if c.LLMModel == "" {
+		problems = append(problems, errors.New("LLM_MODEL is required"))
+	}
+	if c.TriageWorkers < 1 || c.TriageWorkers > 16 {
+		problems = append(problems, fmt.Errorf("TRIAGE_WORKERS must be between 1 and 16, got %d", c.TriageWorkers))
+	}
+
+	return errors.Join(problems...)
+}
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
