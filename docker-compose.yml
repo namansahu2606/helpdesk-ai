@@ -1,0 +1,57 @@
+# One-command stack: the API, PostgreSQL and Ollama.
+#
+#   docker compose up --build -d
+#   docker compose exec ollama ollama pull llama3.1:8b   # first time only, ~5 GB
+#   docker compose exec api seed                          # demo data
+#
+# Host ports can be changed if something else already uses them, e.g.
+#   DB_PORT=5433 OLLAMA_PORT=11435 docker compose up -d
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: helpdesk
+      POSTGRES_PASSWORD: change-me
+      POSTGRES_DB: helpdesk
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Creates the helpdesk_test database for go test on the first start.
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U helpdesk"]
+      interval: 5s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama:/root/.ollama
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      # Inside Compose, services reach each other by name, not localhost.
+      DATABASE_URL: postgres://helpdesk:change-me@db:5432/helpdesk?sslmode=disable
+      LLM_BASE_URL: http://ollama:11434/v1
+    ports:
+      - "${API_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/readyz >/dev/null || exit 1"]
+      interval: 10s
+      retries: 5
+    # Shutdown drains requests and triage within 8 seconds.
+    stop_grace_period: 10s
+
+volumes:
+  pgdata:
+  ollama:

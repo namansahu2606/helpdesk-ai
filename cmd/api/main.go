@@ -108,6 +108,13 @@ func run() error {
 		Drafts:  service.NewDraftService(drafts, tickets, pool),
 		Stats:   service.NewStatsService(repository.NewStatsRepo(db)),
 		Logger:  log,
+		Health: handler.HealthChecks{
+			Database: sqlDB.PingContext,
+			LLM:      llm.Ping,
+		},
+		CORSOrigins:   cfg.CORSOrigins,
+		RateLimit:     cfg.RateLimit,
+		AuthRateLimit: cfg.AuthRateLimit,
 	})
 
 	// An explicit http.Server (instead of router.Run) is what makes a

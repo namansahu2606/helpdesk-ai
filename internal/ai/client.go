@@ -89,3 +89,23 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, tools []Tool) (Messag
 	}
 	return out.Choices[0].Message, nil
 }
+
+// Ping checks that the LLM server answers, by listing its models. It is
+// used by the readiness probe for information only.
+func (c *Client) Ping(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/models", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("llm status %d", resp.StatusCode)
+	}
+	return nil
+}
