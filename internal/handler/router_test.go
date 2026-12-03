@@ -15,6 +15,7 @@ import (
 	"github.com/namansahu2606/helpdesk-ai/internal/repository"
 	"github.com/namansahu2606/helpdesk-ai/internal/service"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 const (
@@ -38,11 +39,25 @@ type testApp struct {
 
 func newTestApp(t *testing.T) *testApp {
 	t.Helper()
-	db := openTestDB(t)
+	return newTestAppWith(t, openTestDB(t), nil)
+}
+
+// newTestAppWith builds the app on db with the given triage queue (nil: new
+// tickets just stay pending).
+func newTestAppWith(t *testing.T, db *gorm.DB, queue service.TriageQueue) *testApp {
+	t.Helper()
 	users := repository.NewUserRepo(db)
+	tickets := repository.NewTicketRepo(db)
 	auth := service.NewAuthService(users, testSecret, bcrypt.MinCost)
 	return &testApp{
-		router: NewRouter(RouterConfig{Auth: auth, Users: service.NewUserService(users)}),
+		router: NewRouter(RouterConfig{
+			Auth:    auth,
+			Users:   service.NewUserService(users),
+			Tickets: service.NewTicketService(tickets, users, queue),
+			KB:      service.NewKBService(repository.NewKBRepo(db)),
+			Drafts:  service.NewDraftService(repository.NewDraftRepo(db), tickets, queue),
+			Stats:   service.NewStatsService(repository.NewStatsRepo(db)),
+		}),
 		auth:   auth,
 		tokens: map[string]string{},
 		ids:    map[string]uint{},

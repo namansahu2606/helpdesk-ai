@@ -104,3 +104,98 @@ func (f *fakeUserStore) DeleteRefreshToken(_ context.Context, hash string) error
 	delete(f.tokens, hash)
 	return nil
 }
+
+// fakeTicketStore is an in-memory TicketStore. It records the last list
+// filter so tests can check how the service scoped a query.
+type fakeTicketStore struct {
+	mu         sync.Mutex
+	tickets    map[uint]model.Ticket
+	messages   []model.Message
+	nextID     uint
+	lastFilter repository.TicketFilter
+}
+
+func newFakeTicketStore() *fakeTicketStore {
+	return &fakeTicketStore{tickets: map[uint]model.Ticket{}, nextID: 1}
+}
+
+func (f *fakeTicketStore) Create(_ context.Context, t model.Ticket) (model.Ticket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t.ID = f.nextID
+	f.nextID++
+	f.tickets[t.ID] = t
+	return t, nil
+}
+
+func (f *fakeTicketStore) FindByID(_ context.Context, id uint) (model.Ticket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.tickets[id]
+	if !ok {
+		return model.Ticket{}, repository.ErrNotFound
+	}
+	return t, nil
+}
+
+func (f *fakeTicketStore) FindWithMessages(ctx context.Context, id uint) (model.Ticket, error) {
+	t, err := f.FindByID(ctx, id)
+	if err != nil {
+		return t, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.messages {
+		if m.TicketID == id {
+			t.Messages = append(t.Messages, m)
+		}
+	}
+	return t, nil
+}
+
+func (f *fakeTicketStore) List(_ context.Context, filter repository.TicketFilter) ([]model.Ticket, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastFilter = filter
+	out := []model.Ticket{}
+	for _, t := range f.tickets {
+		if filter.CustomerID != 0 && t.CustomerID != filter.CustomerID {
+			continue
+		}
+		if filter.Status != "" && t.Status != filter.Status {
+			continue
+		}
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b model.Ticket) int { return int(a.ID) - int(b.ID) })
+	return out, int64(len(out)), nil
+}
+
+func (f *fakeTicketStore) Save(_ context.Context, t model.Ticket) (model.Ticket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tickets[t.ID] = t
+	return t, nil
+}
+
+func (f *fakeTicketStore) AddMessage(_ context.Context, m model.Message, t model.Ticket) (model.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m.ID = uint(len(f.messages) + 1)
+	f.messages = append(f.messages, m)
+	f.tickets[t.ID] = t
+	return m, nil
+}
+
+// fakeQueue records which tickets were queued for triage.
+type fakeQueue struct {
+	mu  sync.Mutex
+	ids []uint
+}
+
+func (q *fakeQueue) Enqueue(id uint) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ids = append(q.ids, id)
+	return true
+}

@@ -81,3 +81,12 @@ func pathID(c *gin.Context, name string) (uint, error) {
 	}
 	return uint(id), nil
 }
+
+// bindOptionalJSON is bindJSON for endpoints whose body may be left out
+// entirely (approve and reject): an empty body means "no changes".
+func bindOptionalJSON(c *gin.Context, dst any) error {
+	if c.Request.ContentLength == 0 {
+		return nil
+	}
+	return bindJSON(c, dst)
+}
