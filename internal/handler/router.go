@@ -11,9 +11,10 @@ import (
 // RouterConfig holds everything the router needs. main.go builds the real
 // services; tests build them on top of in-memory fakes.
 type RouterConfig struct {
-	Auth   *service.AuthService
-	Users  *service.UserService
-	Logger *zap.Logger
+	Auth    *service.AuthService
+	Users   *service.UserService
+	Tickets *service.TicketService
+	Logger  *zap.Logger
 }
 
 // NewRouter builds the Gin engine with all middleware and routes. Tests use
@@ -29,6 +30,7 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 
 	authH := NewAuthHandler(cfg.Auth, cfg.Users)
 	adminH := NewAdminHandler(cfg.Users)
+	ticketH := NewTicketHandler(cfg.Tickets)
 
 	r := gin.New()
 	// Order matters: RequestID first so every later log line has the ID,
@@ -43,6 +45,14 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 
 	authed := v1.Group("", middleware.Auth(cfg.Auth))
 	authed.GET("/auth/me", authH.Me)
+
+	// Ticket routes are open to every logged-in role; the service decides
+	// what each role may see and do (customers: own tickets only).
+	authed.POST("/tickets", ticketH.Create)
+	authed.GET("/tickets", ticketH.List)
+	authed.GET("/tickets/:id", ticketH.Get)
+	authed.PATCH("/tickets/:id", ticketH.Update)
+	authed.POST("/tickets/:id/messages", ticketH.Reply)
 
 	admin := authed.Group("/admin", middleware.RequireRole(model.RoleAdmin))
 	admin.GET("/users", adminH.ListUsers)

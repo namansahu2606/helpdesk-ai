@@ -4,7 +4,7 @@ The backend for a customer-support team. Customers raise tickets, support staff 
 
 Built with Go, Gin, GORM and PostgreSQL.
 
-> Status: **Milestone 1 — foundation and accounts.** Tickets, the knowledge base and the AI agent come in the next milestones.
+> Status: **Milestone 2 — tickets and conversation.** The knowledge base and the AI agent come in the next milestones.
 
 ## Roles
 
@@ -66,10 +66,56 @@ Invalid settings stop the API at startup with every problem listed.
 | GET | `/api/v1/auth/me` | logged in | the current user |
 | GET | `/api/v1/admin/users` | admin | list users |
 | PATCH | `/api/v1/admin/users/:id/role` | admin | `{"role":"staff"}`; admins cannot change their own role |
+| POST | `/api/v1/tickets` | customer | raise a ticket → 201 (staff and admins get 403) |
+| GET | `/api/v1/tickets` | logged in | customers: their own, newest first. Staff: the queue, see below |
+| GET | `/api/v1/tickets/:id` | owner or staff | the ticket with its messages |
+| POST | `/api/v1/tickets/:id/messages` | owner or staff | `{"body": "..."}`; staff may add `"internal": true` |
+| PATCH | `/api/v1/tickets/:id` | staff (customers: close own) | any of `status`, `priority`, `category`, `assignee_id` |
 
 Protected routes need `Authorization: Bearer <access_token>`. The token is verified (HS256 only, expiry required) and then the user is **loaded from the database on every request**, so a role change or a deleted account takes effect immediately rather than when the token expires.
 
 Passwords are hashed with bcrypt (cost 12). Refresh tokens are 32 random bytes; only their SHA-256 hash is stored, and each one is consumed with `DELETE ... RETURNING`, so it works exactly once even under concurrent requests.
+
+## Tickets
+
+### What customers see
+
+Customers only ever see their own tickets. Asking for someone else's ticket returns **404, not 403**, so nobody can probe which ticket IDs exist. Customers get a separate response shape that leaves out staff-only fields (`priority`, `assignee_id`, `triage_status`, `customer_id`), and internal notes are removed in the service **and** skipped again when the customer DTO is built:
+
+```json
+{"id": 12, "subject": "Password reset", "body": "...", "status": "waiting_customer", "category": "account",
+ "messages": [{"id": 31, "body": "Hi Asha, reset emails can land in spam...", "from": "support", "created_at": "..."}]}
+```
+
+### The staff queue
+
+`GET /tickets` for staff and admins returns every ticket, **most urgent first** (`urgent`, `high`, `medium`, `low`), then oldest first within a priority. Filters can be combined:
+
+| Query | Meaning |
+|---|---|
+| `status`, `priority`, `category` | exact match; unknown values give 400 |
+| `assignee=me` / `assignee=unassigned` | tickets assigned to the caller / to nobody |
+| `page`, `limit` | 1-based page, `limit` 1–100 (default 20) |
+
+```json
+{"items": [...], "page": 1, "limit": 20, "total": 42}
+```
+
+### Status rules
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `open` | new, nobody has replied | creating a ticket; a customer reply on a resolved ticket reopens it |
+| `in_progress` | staff are working on it | staff; a customer answering a `waiting_customer` ticket |
+| `waiting_customer` | staff replied and need an answer | any public staff reply (and, later, approving an AI draft) |
+| `resolved` | fixed; the customer can reopen by replying | staff (`resolved_at` is set, and cleared on reopening) |
+| `closed` | finished; no more replies | staff, or the customer on their own ticket |
+
+- The first public staff reply sets `first_reply_at` (used for the response-time stats); later replies do not move it.
+- Internal notes never change the status or `first_reply_at`: the customer cannot see them.
+- A closed ticket is final: replies and changes give `409 CONFLICT`.
+- `PATCH` with `"assignee_id": null` unassigns; leaving the field out keeps the assignee. Only staff and admins can be assignees.
+- Customers may only send `{"status": "closed"}` for their own ticket; anything else is 403.
 
 ## Errors
 
@@ -85,7 +131,7 @@ Every error has the same shape:
 | 401 | `UNAUTHORIZED`, `INVALID_CREDENTIALS` |
 | 403 | `FORBIDDEN` |
 | 404 | `NOT_FOUND` |
-| 409 | `CONFLICT` (email already registered) |
+| 409 | `CONFLICT` (email already registered, ticket is closed) |
 | 500 | `INTERNAL` (details are logged with the request ID, never sent) |
 
 ## Layout
@@ -101,7 +147,7 @@ helpdesk-ai/
 │   ├── apperr/           client-facing errors and the JSON error shape
 │   ├── model/            database models
 │   ├── repository/       GORM queries
-│   ├── service/          business rules: registration, tokens, roles
+│   ├── service/          business rules: registration, tokens, roles, ticket access and status
 │   ├── handler/          Gin handlers, DTOs and the router
 │   └── middleware/       request ID, request log, recovery, errors, auth, roles
 └── migrations/           SQL migrations, embedded into the binary
