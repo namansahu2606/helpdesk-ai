@@ -119,3 +119,25 @@ func TestChatRespectsContext(t *testing.T) {
 		t.Fatal("expected an error for a cancelled context")
 	}
 }
+
+func TestPing(t *testing.T) {
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" || r.Method != http.MethodGet {
+			t.Errorf("ping request = %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer ok.Close()
+	if err := NewClient(ok.URL, "k", "m").Ping(context.Background()); err != nil {
+		t.Errorf("ping = %v", err)
+	}
+
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
+	defer bad.Close()
+	if err := NewClient(bad.URL, "k", "m").Ping(context.Background()); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("ping 401 = %v", err)
+	}
+	if err := NewClient("http://127.0.0.1:1", "k", "m").Ping(context.Background()); err == nil {
+		t.Error("ping to a closed port succeeded")
+	}
+}

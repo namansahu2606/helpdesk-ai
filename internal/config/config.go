@@ -38,6 +38,14 @@ type Config struct {
 	// TriageTimeout is the budget for one ticket's whole agent run. 90s
 	// suits a GPU or a hosted model; CPU-only machines need minutes.
 	TriageTimeout time.Duration
+
+	// CORSOrigins are browser origins allowed to call the API (comma
+	// separated in CORS_ALLOWED_ORIGINS). Empty: no cross-origin access.
+	CORSOrigins []string
+	// RateLimit and AuthRateLimit are requests per minute per client IP,
+	// for the whole API and for login/register/refresh respectively.
+	RateLimit     int
+	AuthRateLimit int
 }
 
 // Load reads .env (if present) and the environment, applies defaults and
@@ -66,6 +74,10 @@ func Load() (Config, error) {
 		problems = append(problems, fmt.Errorf("TRIAGE_WORKERS must be a number, got %q", os.Getenv("TRIAGE_WORKERS")))
 	}
 	cfg.TriageWorkers = workers
+
+	cfg.CORSOrigins = splitList(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	cfg.RateLimit, problems = intSetting("RATE_LIMIT_PER_MINUTE", "100", problems)
+	cfg.AuthRateLimit, problems = intSetting("AUTH_RATE_LIMIT_PER_MINUTE", "10", problems)
 
 	timeout, err := time.ParseDuration(getenv("TRIAGE_TIMEOUT", "90s"))
 	if err != nil {
@@ -113,7 +125,37 @@ func (c Config) validate() error {
 		problems = append(problems, fmt.Errorf("TRIAGE_TIMEOUT must be between 10s and 30m, got %s", c.TriageTimeout))
 	}
 
+	for _, origin := range c.CORSOrigins {
+		if u, err := url.Parse(origin); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") {
+			problems = append(problems, fmt.Errorf("CORS_ALLOWED_ORIGINS: %q must be an origin like https://app.example.com (no wildcards or paths)", origin))
+		}
+	}
+	if c.RateLimit < 1 || c.AuthRateLimit < 1 {
+		problems = append(problems, errors.New("RATE_LIMIT_PER_MINUTE and AUTH_RATE_LIMIT_PER_MINUTE must be at least 1"))
+	}
+
 	return errors.Join(problems...)
+}
+
+// intSetting reads a whole-number setting, recording a problem if it is
+// not a number.
+func intSetting(key, fallback string, problems []error) (int, []error) {
+	n, err := strconv.Atoi(getenv(key, fallback))
+	if err != nil {
+		problems = append(problems, fmt.Errorf("%s must be a number, got %q", key, os.Getenv(key)))
+	}
+	return n, problems
+}
+
+// splitList splits a comma-separated value, dropping blanks.
+func splitList(v string) []string {
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, strings.TrimRight(part, "/"))
+		}
+	}
+	return out
 }
 
 func getenv(key, fallback string) string {
