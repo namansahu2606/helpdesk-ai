@@ -78,11 +78,13 @@ func run() error {
 	users := repository.NewUserRepo(db)
 	authSvc := service.NewAuthService(users, cfg.JWTSecret, service.BcryptCost)
 	userSvc := service.NewUserService(users)
+	ticketSvc := service.NewTicketService(repository.NewTicketRepo(db), users, nil)
 
 	router := handler.NewRouter(handler.RouterConfig{
-		Auth:   authSvc,
-		Users:  userSvc,
-		Logger: log,
+		Auth:    authSvc,
+		Users:   userSvc,
+		Tickets: ticketSvc,
+		Logger:  log,
 	})
 
 	// An explicit http.Server (instead of router.Run) is what makes a
