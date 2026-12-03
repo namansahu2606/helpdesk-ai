@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -34,6 +35,9 @@ type Config struct {
 	LLMAPIKey     string
 	LLMModel      string
 	TriageWorkers int
+	// TriageTimeout is the budget for one ticket's whole agent run. 90s
+	// suits a GPU or a hosted model; CPU-only machines need minutes.
+	TriageTimeout time.Duration
 }
 
 // Load reads .env (if present) and the environment, applies defaults and
@@ -62,6 +66,12 @@ func Load() (Config, error) {
 		problems = append(problems, fmt.Errorf("TRIAGE_WORKERS must be a number, got %q", os.Getenv("TRIAGE_WORKERS")))
 	}
 	cfg.TriageWorkers = workers
+
+	timeout, err := time.ParseDuration(getenv("TRIAGE_TIMEOUT", "90s"))
+	if err != nil {
+		problems = append(problems, fmt.Errorf("TRIAGE_TIMEOUT must be a duration like 90s or 5m, got %q", os.Getenv("TRIAGE_TIMEOUT")))
+	}
+	cfg.TriageTimeout = timeout
 
 	if err := errors.Join(append(problems, cfg.validate())...); err != nil {
 		return Config{}, err
@@ -98,6 +108,9 @@ func (c Config) validate() error {
 	}
 	if c.TriageWorkers < 1 || c.TriageWorkers > 16 {
 		problems = append(problems, fmt.Errorf("TRIAGE_WORKERS must be between 1 and 16, got %d", c.TriageWorkers))
+	}
+	if c.TriageTimeout < 10*time.Second || c.TriageTimeout > 30*time.Minute {
+		problems = append(problems, fmt.Errorf("TRIAGE_TIMEOUT must be between 10s and 30m, got %s", c.TriageTimeout))
 	}
 
 	return errors.Join(problems...)

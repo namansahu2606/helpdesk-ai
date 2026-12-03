@@ -4,7 +4,7 @@ The backend for a customer-support team. Customers raise tickets, support staff 
 
 Built with Go, Gin, GORM and PostgreSQL.
 
-> Status: **Milestone 3 — knowledge base and the triage agent.** Background triage, draft approval and stats come in milestone 4.
+> Status: **Milestone 4 — background triage and review.** Production hardening, Docker and the seed data come in milestone 5.
 
 ## Roles
 
@@ -51,7 +51,8 @@ Without `ADMIN_PASSWORD` the password is read from standard input, which keeps i
 | `LLM_BASE_URL` | `http://localhost:11434/v1` | any OpenAI-compatible API (Ollama, OpenAI, Gemini) |
 | `LLM_API_KEY` | empty | ignored by Ollama; keep a real key in `.env`, never in git |
 | `LLM_MODEL` | `llama3.1:8b` | must support tool calling |
-| `TRIAGE_WORKERS` | `2` | 1–16 |
+| `TRIAGE_WORKERS` | `2` | 1–16; keep 1–2 with a local model, more workers only slow every call |
+| `TRIAGE_TIMEOUT` | `90s` | budget for one ticket (10s–30m); CPU-only Ollama needs several minutes |
 
 Invalid settings stop the API at startup with every problem listed.
 
@@ -76,6 +77,11 @@ Invalid settings stop the API at startup with every problem listed.
 | POST | `/api/v1/kb` | admin | `{"title": "...", "body": "..."}` → 201 |
 | PUT | `/api/v1/kb/:id` | admin | replace title and body |
 | DELETE | `/api/v1/kb/:id` | admin | → 204 |
+| GET | `/api/v1/tickets/:id/ai-draft` | staff | triage status (and error) plus the latest draft |
+| POST | `/api/v1/tickets/:id/ai-draft/approve` | staff | optional `reply`, `category`, `priority` overrides; posts the reply as the caller → 201 |
+| POST | `/api/v1/tickets/:id/ai-draft/reject` | staff | optional `{"reason": "..."}` |
+| POST | `/api/v1/tickets/:id/triage` | staff | re-run triage → 202 (409 if already pending) |
+| GET | `/api/v1/admin/stats` | admin | counts by status, average first-response time, draft approval rate |
 
 Protected routes need `Authorization: Bearer <access_token>`. The token is verified (HS256 only, expiry required) and then the user is **loaded from the database on every request**, so a role change or a deleted account takes effect immediately rather than when the token expires.
 
@@ -112,7 +118,7 @@ Customers only ever see their own tickets. Asking for someone else's ticket retu
 |---|---|---|
 | `open` | new, nobody has replied | creating a ticket; a customer reply on a resolved ticket reopens it |
 | `in_progress` | staff are working on it | staff; a customer answering a `waiting_customer` ticket |
-| `waiting_customer` | staff replied and need an answer | any public staff reply (and, later, approving an AI draft) |
+| `waiting_customer` | staff replied and need an answer | any public staff reply, or approving an AI draft |
 | `resolved` | fixed; the customer can reopen by replying | staff (`resolved_at` is set, and cleared on reopening) |
 | `closed` | finished; no more replies | staff, or the customer on their own ticket |
 
@@ -134,7 +140,7 @@ Search uses PostgreSQL full-text search instead of `LIKE`:
 
 ## AI triage
 
-Every new ticket gets a triage run: an agent reads it, looks for similar resolved tickets and knowledge-base articles, picks a category and priority, and drafts a reply. **Nothing is sent to the customer or changed on the ticket by the agent.** Its output is a draft that a staff member reviews (approval and the background worker come in milestone 4).
+Every new ticket gets a triage run: an agent reads it, looks for similar resolved tickets and knowledge-base articles, picks a category and priority, and drafts a reply. **Nothing is sent to the customer or changed on the ticket by the agent.** Its output is a draft that a staff member reviews.
 
 ```
 ticket ──► agent loop (max 8 model calls) ──► Result{category, priority, reply, summary}
@@ -160,6 +166,55 @@ Safety rules:
 - Tool errors (bad arguments, a failed search) go back to the model as text so it can correct itself; they do not crash the run.
 
 The `internal/ai` client speaks the OpenAI-compatible Chat Completions format, so Ollama (default), OpenAI or any compatible server works by changing `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`.
+
+### Background triage
+
+```
+POST /tickets ─► save ticket (triage_status = pending) ─► pool.Enqueue(id) ─► 201 at once
+                                                              │
+               worker: load ticket ─► agent run (TRIAGE_TIMEOUT) ─► save AIDraft (pending_review)
+                                                                  └► or mark triage failed (+ reason)
+```
+
+- `Enqueue` never blocks a request. If the queue (100 jobs) is full, the ticket simply stays `pending`.
+- **The database is the source of truth, not the channel.** At startup `Resume` queues every ticket still `pending`, so nothing is lost to a full queue, a crash or a restart. Workers skip tickets that are no longer pending, so a ticket queued twice is triaged once.
+- On shutdown the HTTP server stops first (no new tickets), then the pool: running tickets get until the shutdown deadline (8s), then their runs are cancelled and they stay `pending` for the next start. They are **not** marked failed, because it was not their fault.
+- A run that times out or never completes its draft is marked `failed` with the reason in `triage_error`; staff can re-run it.
+- Each re-run adds a new draft; an older draft still waiting for review is marked superseded (rejected, no reviewer).
+
+### Reviewing a draft
+
+`GET /tickets/:id/ai-draft` (staff only; customers get 403, even on their own ticket):
+
+```json
+{"ticket_id": 3, "triage_status": "done",
+ "draft": {"id": 2, "suggested_category": "technical", "suggested_priority": "high",
+           "reply": "Sorry to hear that ...", "summary": "The customer's password reset email is not arriving ...",
+           "status": "pending_review", "model": "llama3.1:8b", "steps": 4, "duration_ms": 191874}}
+```
+
+**Approve** does four things in one database transaction, with the draft and ticket rows locked (`SELECT ... FOR UPDATE`) so two staff approving at once cannot both win:
+
+1. post the reply (the staff member's edit, if given) as **their** message;
+2. apply the suggested (or overridden) category and priority;
+3. set the ticket to `waiting_customer`, and `first_reply_at` if it is the first reply;
+4. mark the draft approved with the reviewer and time.
+
+If any step fails, none of them happen. Approving or rejecting an already reviewed draft gives `409`, as does approving on a closed ticket. **Reject** only marks the draft; nothing reaches the customer.
+
+### Stats
+
+`GET /admin/stats`:
+
+```json
+{"tickets": {"total": 3, "open": 2, "by_status": {"open": 1, "in_progress": 0, "waiting_customer": 1, "resolved": 1, "closed": 0}},
+ "first_response": {"tickets": 1, "average_seconds": 542.5},
+ "triage": {"pending": 0, "done": 3, "failed": 0},
+ "drafts": {"by_status": {"pending_review": 0, "approved": 1, "rejected": 1}, "approved": 1, "rejected": 1,
+            "approval_rate": 0.5, "avg_steps": 4, "avg_duration_ms": 272291}}
+```
+
+`open` is everything not resolved or closed. `approval_rate` is approved ÷ (approved + rejected) over drafts a person actually reviewed (superseded drafts do not count), and `null` before the first review.
 
 ### Try it on one ticket
 
@@ -191,7 +246,7 @@ Every error has the same shape:
 
 ```
 helpdesk-ai/
-├── cmd/api/              config, logger, database, migrations, router, graceful shutdown
+├── cmd/api/              config, logger, database, migrations, LLM client, worker pool, router, graceful shutdown
 ├── cmd/createadmin/      creates or promotes the first admin
 ├── cmd/triage/           runs the triage agent on one ticket and prints the result
 ├── internal/
@@ -203,7 +258,7 @@ helpdesk-ai/
 │   ├── repository/       GORM queries
 │   ├── service/          business rules: registration, tokens, roles, tickets, knowledge base
 │   ├── ai/               OpenAI-compatible chat client and the tool-calling agent loop
-│   ├── triage/           triage tools, prompt and Run
+│   ├── triage/           triage tools, prompt, Run and the background worker pool
 │   ├── testdb/           per-package Postgres schemas for database tests
 │   ├── handler/          Gin handlers, DTOs and the router
 │   └── middleware/       request ID, request log, recovery, errors, auth, roles
@@ -222,3 +277,5 @@ go test ./...           # also the handler and repository tests against PostgreS
 Handler tests run the real router and repositories against the `helpdesk_test` database (override with `TEST_DATABASE_URL`). Each test package uses its own schema and each test starts from empty tables.
 
 The AI code is tested without a model: the client against an `httptest` server that returns OpenAI-format responses (tool calls, error statuses, empty and broken bodies), and the agent and triage against a scripted fake LLM covering the happy path, an invalid category the model corrects, a run that never drafts a reply, and a runaway loop.
+
+The worker pool is tested with fakes for a full queue (Enqueue must not block), Resume with a backlog larger than the queue, timeouts, duplicate jobs, and shutdown (waiting for a running ticket, and cancelling it at the deadline without marking it failed). The handler tests run the real pool against the test database with a fake model, end to end: raise → draft → approve → customer view, plus reject, re-run, a failed run and stats. Repository tests check that a failed approval leaves nothing behind.
